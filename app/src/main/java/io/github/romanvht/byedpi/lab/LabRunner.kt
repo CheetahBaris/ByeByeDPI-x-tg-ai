@@ -456,7 +456,7 @@ class LabRunner(
             }
 
             val perSite = LinkedHashMap<String, SiteStat>()
-            for (p in pairs) perSite[p.first] = SiteStat(p.second, repeats)
+            for (p in pairs) perSite[p.site] = SiteStat(p.successCount, repeats)
 
             StrategyResult(
                 strategy = parsed.normalized,

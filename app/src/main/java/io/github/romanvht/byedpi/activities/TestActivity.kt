@@ -1,5 +1,6 @@
 package io.github.romanvht.byedpi.activities
 
+import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.net.VpnService
@@ -11,6 +12,7 @@ import android.view.WindowManager
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.annotation.StringRes
 import androidx.core.content.edit
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -31,6 +33,7 @@ import io.github.romanvht.byedpi.services.ServiceManager
 import io.github.romanvht.byedpi.services.TestService
 import io.github.romanvht.byedpi.services.appStatus
 import io.github.romanvht.byedpi.utility.HistoryUtils
+import io.github.romanvht.byedpi.utility.formatTestResult
 import io.github.romanvht.byedpi.utility.getPreferences
 import io.github.romanvht.byedpi.utility.mode
 import kotlinx.coroutines.Dispatchers
@@ -40,6 +43,20 @@ import java.net.InetSocketAddress
 import java.net.Socket
 
 class TestActivity : BaseActivity() {
+
+    companion object {
+        private const val EXTRA_COMMANDS = "test_commands"
+        private const val EXTRA_TITLE = "test_title"
+
+        private const val PROTO_MTPROTO = 0
+        private const val PROTO_SOCKS5 = 1
+        private const val PROTO_UNKNOWN = 2
+
+        fun historyIntent(context: Context, commands: List<String>, @StringRes title: Int): Intent =
+            Intent(context, TestActivity::class.java)
+                .putStringArrayListExtra(EXTRA_COMMANDS, ArrayList(commands))
+                .putExtra(EXTRA_TITLE, title)
+    }
 
     private lateinit var strategiesRecyclerView: RecyclerView
     private lateinit var progressTextView: TextView
@@ -52,12 +69,17 @@ class TestActivity : BaseActivity() {
     private var renderedRunId = -1L
     private val isTesting: Boolean get() = TestService.isRunning
     private val prefs by lazy { getPreferences() }
+    private val requestedCommands by lazy { intent.getStringArrayListExtra(EXTRA_COMMANDS) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ServiceManager.refresh(this)
         setContentView(R.layout.activity_proxy_test)
         setupToolbar()
+
+        if (requestedCommands != null) {
+            setTitle(intent.getIntExtra(EXTRA_TITLE, R.string.title_test))
+        }
 
         cmdHistoryUtils = HistoryUtils(this)
         strategiesRecyclerView = findViewById(R.id.strategiesRecyclerView)
@@ -86,7 +108,12 @@ class TestActivity : BaseActivity() {
         startStopButton.setOnClickListener {
             startStopButton.isClickable = false
 
-            if (isTesting) TestService.stop() else TestService.start(this)
+            if (isTesting) {
+                TestService.stop()
+            } else {
+                val commands = requestedCommands
+                TestService.start(this, commands, appendResults = commands != null)
+            }
 
             startStopButton.postDelayed({ startStopButton.isClickable = true }, 1000)
         }
@@ -102,7 +129,7 @@ class TestActivity : BaseActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (!isTesting && appStatus.first == AppStatus.Running) {
+                if (requestedCommands == null && !isTesting && appStatus.first == AppStatus.Running) {
                     val intent = Intent(this@TestActivity, MainActivity::class.java)
                     intent.flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
                     startActivity(intent)
@@ -143,6 +170,23 @@ class TestActivity : BaseActivity() {
     }
 
     private fun renderState(state: TestState) {
+        val commands = requestedCommands
+
+        val visibleStrategies = if (commands != null && (!state.isRunning || state.currentStrategy == 0)) {
+            val savedByCommand = if (state.isRunning) emptyMap() else state.strategies.associateBy { it.command }
+            commands.map { savedByCommand[it] ?: StrategyResult(command = it) }
+        } else {
+            state.strategies
+        }
+
+        val hasResults = if (commands == null) {
+            state.strategies.isNotEmpty()
+        } else {
+            visibleStrategies.isNotEmpty() && visibleStrategies.all {
+                it.isCompleted
+            }
+        }
+
         startStopButton.text = getString(if (state.isRunning) R.string.test_stop else R.string.test_start)
         startStopButton.isEnabled = !state.isStopping
         if (state.isRunning) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -152,22 +196,22 @@ class TestActivity : BaseActivity() {
             state.isRunning && state.currentStrategy > 0 -> getString(R.string.test_process, state.currentStrategy, state.strategies.size)
             state.isRunning -> ""
             state.failed || state.wasInterrupted -> getString(R.string.test_proxy_error)
-            state.strategies.isNotEmpty() -> getString(R.string.test_complete)
+            hasResults -> getString(R.string.test_complete)
             else -> ""
         }
-        disclaimerTextView.visibility = if (state.wasInterrupted || (!state.isRunning && state.strategies.isEmpty())) View.VISIBLE else View.GONE
+        disclaimerTextView.visibility = if (state.wasInterrupted || (!state.isRunning && !hasResults)) View.VISIBLE else View.GONE
         disclaimerTextView.text = getString(if (state.wasInterrupted) R.string.test_crash else R.string.test_disclaimer)
 
         strategyAdapter.setTestingState(state.isRunning)
-        val replace = renderedRunId != state.runId || strategies.map { it.command } != state.strategies.map { it.command }
-        val reorder = replace || strategies.indices.any { strategies[it].isCompleted != state.strategies[it].isCompleted }
+        val replace = renderedRunId != state.runId || strategies.map { it.command } != visibleStrategies.map { it.command }
+        val reorder = replace || strategies.indices.any { strategies[it].isCompleted != visibleStrategies[it].isCompleted }
         if (replace) {
             strategies.clear()
-            strategies.addAll(state.strategies.map { it.copy(siteResults = it.siteResults.toMutableList()) })
+            strategies.addAll(visibleStrategies.map { it.copy(siteResults = it.siteResults.toMutableList()) })
             renderedRunId = state.runId
         } else {
             strategies.forEachIndexed { index, strategy ->
-                val value = state.strategies[index]
+                val value = visibleStrategies[index]
                 if (strategy.copy(isExpanded = value.isExpanded) != value) {
                     strategy.successCount = value.successCount
                     strategy.totalRequests = value.totalRequests
@@ -221,10 +265,10 @@ class TestActivity : BaseActivity() {
             sb.appendLine("${strategy.command}\n")
 
             strategy.siteResults.forEach { site ->
-                sb.appendLine("${site.site} - ${site.successCount}/${site.totalCount}")
+                sb.appendLine("${site.site} - ${formatTestResult(site.successCount, site.totalCount, site.responseTimeMs)}")
             }
 
-            sb.appendLine("\n${strategy.successCount}/${strategy.totalRequests}")
+            sb.appendLine("\n${formatTestResult(strategy.successCount, strategy.totalRequests, strategy.responseTimeMs)}")
             sb.appendLine("-------------")
         }
 
@@ -233,12 +277,6 @@ class TestActivity : BaseActivity() {
         clipboard.setPrimaryClip(clip)
 
         Toast.makeText(this, R.string.toast_copied, Toast.LENGTH_SHORT).show()
-    }
-
-    private companion object {
-        const val PROTO_MTPROTO = 0
-        const val PROTO_SOCKS5 = 1
-        const val PROTO_UNKNOWN = 2
     }
 
     /**
